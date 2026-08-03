@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import net, { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -57,6 +57,21 @@ const socketPlugins = [
   { name: "Kilo", modulePath: "./kilo/herdr-agent-state.js", sessionID: "kilo-session" },
 ] as const;
 
+test("Pi managed integration metadata is version 10 and requires shutdown cleanup", async () => {
+  const [asset, integrationModule, integrationTests] = await Promise.all([
+    readFile(new URL("./pi/herdr-agent-state.ts", import.meta.url), "utf8"),
+    readFile(new URL("../mod.rs", import.meta.url), "utf8"),
+    readFile(new URL("../tests.rs", import.meta.url), "utf8"),
+  ]);
+
+  expect(asset).toContain("// HERDR_INTEGRATION_VERSION=10");
+  expect(integrationModule).toContain("const PI_INTEGRATION_VERSION: u32 = 10;");
+  expect(integrationModule).toContain("const OMP_INTEGRATION_VERSION: u32 = 8;");
+  expect(integrationTests).toContain(
+    'assert!(PI_EXTENSION_ASSET.contains("pi.on(\\"session_shutdown\\""));',
+  );
+});
+
 function importFresh(modulePath: string) {
   importCounter += 1;
   return import(`${modulePath}?test=${importCounter}`);
@@ -77,7 +92,9 @@ function createExtensionHarness() {
       events: {
         on(event: string, handler: Handler) {
           eventHandlers.set(event, handler);
-          return () => {};
+          return () => {
+            if (eventHandlers.get(event) === handler) eventHandlers.delete(event);
+          };
         },
       },
     },
@@ -268,8 +285,293 @@ test("Pi reports idle only after the agent settles", async () => {
   expect(requestStates(requests)).toEqual(["idle", "working", "idle"]);
 });
 
-test("Pi settlement preserves explicit blocked-state precedence", async () => {
-  const requests = await startRecordingServer("pi-settled-blocked");
+test("Pi goes working while delegated children are active, then idle once only pending remains", async () => {
+  const requests = await startRecordingServer("pi-child-running");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  await handlers.get("session_start")?.({ reason: "startup" }, piContext(() => true));
+  await waitFor(() => requestStates(requests).length === 1);
+
+  emitSubagentActivity(eventHandlers, 1, 0, 10);
+  await waitFor(() => requestStates(requests).length === 2);
+  emitSubagentActivity(eventHandlers, 0, 1, 11);
+  await waitFor(() => requestStates(requests).length === 3);
+
+  expect(requestStates(requests)).toEqual(["idle", "working", "idle"]);
+  expect(requestMessages(requests)).toEqual([
+    undefined,
+    "delegated: 1 active, 0 terminal pending",
+    "delegated: 0 active, 1 terminal pending",
+  ]);
+});
+
+test("Pi tracks overlapping delegated children, working while any remain active", async () => {
+  const requests = await startRecordingServer("pi-child-overlap");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  await handlers.get("session_start")?.({ reason: "startup" }, piContext(() => true));
+  await waitFor(() => requestStates(requests).length === 1);
+
+  emitSubagentActivity(eventHandlers, 2, 0, 20);
+  await waitFor(() => requestStates(requests).length === 2);
+  emitSubagentActivity(eventHandlers, 1, 1, 21);
+  await waitFor(() => requestStates(requests).length === 3);
+  emitSubagentActivity(eventHandlers, 0, 2, 22);
+  await waitFor(() => requestStates(requests).length === 4);
+  emitSubagentActivity(eventHandlers, 0, 0, 23);
+  await waitFor(() => requestStates(requests).length === 5);
+
+  expect(requestStates(requests)).toEqual(["idle", "working", "working", "idle", "idle"]);
+  expect(requestMessages(requests)).toEqual([
+    undefined,
+    "delegated: 2 active, 0 terminal pending",
+    "delegated: 1 active, 1 terminal pending",
+    "delegated: 0 active, 2 terminal pending",
+    undefined,
+  ]);
+});
+
+test("Pi keeps the pane working while delegated children remain active past root settle", async () => {
+  const requests = await startRecordingServer("pi-child-diagnostics");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  let idle = true;
+  const context = piContext(() => idle);
+  await handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length === 1);
+
+  idle = false;
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => requestStates(requests).length === 2);
+  eventHandlers.get("subagents:activity")?.(
+    {
+      version: 1,
+      source: "subagents",
+      active: 2,
+      pending: 1,
+      seq: 30,
+      result: "TOP SECRET CHILD OUTPUT",
+    },
+    undefined,
+  );
+  await waitFor(() => requestStates(requests).length === 3);
+
+  expect(requestStates(requests)).toEqual(["idle", "working", "working"]);
+  expect(requestMessages(requests)).toEqual([
+    undefined,
+    undefined,
+    "delegated: 2 active, 1 terminal pending",
+  ]);
+  expect(JSON.stringify(requests)).not.toContain("TOP SECRET CHILD OUTPUT");
+
+  // Root loop settles, but children are still active: the pane must stay working.
+  idle = true;
+  handlers.get("agent_settled")?.({}, context);
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["idle", "working", "working"]);
+
+  // Children finish (active drops to 0); terminal-pending-only is idle.
+  emitSubagentActivity(eventHandlers, 0, 1, 31);
+  await waitFor(() => requestStates(requests).length === 4);
+  expect(requestStates(requests)).toEqual(["idle", "working", "working", "idle"]);
+  expect(requestMessages(requests)).toEqual([
+    undefined,
+    undefined,
+    "delegated: 2 active, 1 terminal pending",
+    "delegated: 0 active, 1 terminal pending",
+  ]);
+});
+
+test("Pi ignores malformed, foreign, and stale delegated activity payloads", async () => {
+  const requests = await startRecordingServer("pi-child-invalid");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  await handlers.get("session_start")?.({ reason: "reload" }, piContext(() => false));
+  await waitFor(() => requestStates(requests).length === 1);
+  const activity = eventHandlers.get("subagents:activity");
+  expect(activity).toBeDefined();
+  activity?.(null, undefined);
+  activity?.({ version: 2, source: "subagents", active: 1, pending: 0, seq: 40 }, undefined);
+  activity?.({ version: 1, source: "workflows", active: 1, pending: 0, seq: 40 }, undefined);
+  activity?.({ version: 1, source: "subagents", active: -1, pending: 0, seq: 40 }, undefined);
+  activity?.({ version: 1, source: "subagents", active: 0.5, pending: 0, seq: 40 }, undefined);
+  activity?.({ version: 1, source: "subagents", active: 1, pending: -1, seq: 40 }, undefined);
+  activity?.({ version: 1, source: "subagents", active: 1, pending: 0.5, seq: 40 }, undefined);
+  activity?.({ version: 1, source: "subagents", active: 1, pending: 0, seq: Number.NaN }, undefined);
+  activity?.({ version: 1, source: "subagents", active: 1, pending: 0, seq: -1 }, undefined);
+  activity?.({ version: 1, source: "subagents", active: 1, pending: 0, seq: 0.5 }, undefined);
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["working"]);
+  expect(requestMessages(requests)).toEqual([undefined]);
+
+  emitSubagentActivity(eventHandlers, 1, 2, 41);
+  await waitFor(() => requestStates(requests).length === 2);
+  emitSubagentActivity(eventHandlers, 0, 0, 40);
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["working", "working"]);
+  expect(requestMessages(requests)).toEqual([
+    undefined,
+    "delegated: 1 active, 2 terminal pending",
+  ]);
+});
+
+test("Pi clears child activity listeners across shutdown and reload", async () => {
+  const requests = await startRecordingServer("pi-child-reload");
+  const first = createExtensionHarness();
+  const { default: installFirst } = await importFresh("./pi/herdr-agent-state.ts");
+  installFirst(first.pi);
+
+  await first.handlers.get("session_start")?.(
+    { reason: "startup" },
+    piContext(() => true),
+  );
+  await waitFor(() => requestStates(requests).length === 1);
+  emitSubagentActivity(first.eventHandlers, 1, 0, 50);
+  await waitFor(() => requestStates(requests).length === 2);
+  expect(requestStates(requests)).toEqual(["idle", "working"]);
+
+  await first.handlers.get("session_shutdown")?.({ reason: "reload" }, undefined);
+  expect(first.eventHandlers.has("subagents:activity")).toBe(false);
+  expect(first.eventHandlers.has("root:blocked")).toBe(false);
+  expect(first.eventHandlers.has("herdr:blocked")).toBe(false);
+
+  const second = createExtensionHarness();
+  const { default: installSecond } = await importFresh("./pi/herdr-agent-state.ts");
+  installSecond(second.pi);
+  await second.handlers.get("session_start")?.(
+    { reason: "reload" },
+    piContext(() => true),
+  );
+  await waitFor(() => requestStates(requests).length === 3);
+  expect(requestStates(requests)).toEqual(["idle", "working", "idle"]);
+});
+
+test("Pi ignores child activity in headless and non-Herdr sessions", async () => {
+  const requests = await startRecordingServer("pi-child-headless");
+  const headless = createExtensionHarness();
+  const { default: installHeadless } = await importFresh("./pi/herdr-agent-state.ts");
+  installHeadless(headless.pi);
+  await headless.handlers.get("session_start")?.(
+    { reason: "startup" },
+    { ...piContext(() => true), hasUI: false },
+  );
+  emitSubagentActivity(headless.eventHandlers, 1, 0, 60);
+  emitRootBlocked(headless.eventHandlers, true, 60);
+  await Bun.sleep(25);
+  expect(requests).toEqual([]);
+
+  delete process.env.HERDR_ENV;
+  const disabled = createExtensionHarness();
+  const { default: installDisabled } = await importFresh("./pi/herdr-agent-state.ts");
+  installDisabled(disabled.pi);
+  expect(disabled.handlers.size).toBe(0);
+  expect(disabled.eventHandlers.size).toBe(0);
+});
+
+test("Pi maps the canonical ask-user blocked timeline to sanitized state requests", async () => {
+  const requests = await startRecordingServer("pi-ask-user-timeline");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  expect(eventHandlers.has("root:blocked")).toBe(true);
+  expect(eventHandlers.has("herdr:blocked")).toBe(false);
+
+  let idle = true;
+  const context = piContext(() => idle);
+  await handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length === 1);
+
+  idle = false;
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => requestStates(requests).length === 2);
+
+  eventHandlers.get("root:blocked")?.(
+    {
+      version: 1,
+      source: "ask-user",
+      blocked: true,
+      seq: 1,
+      label: "What is the secret launch code?",
+    },
+    context,
+  );
+  await waitFor(() => requestStates(requests).length === 3);
+
+  emitRootBlocked(eventHandlers, false, 2);
+  await waitFor(() => requestStates(requests).length === 4);
+
+  idle = true;
+  handlers.get("agent_settled")?.({}, context);
+  await waitFor(() => requestStates(requests).length === 5);
+
+  expect(requestStates(requests)).toEqual([
+    "idle",
+    "working",
+    "blocked",
+    "working",
+    "idle",
+  ]);
+  expect(requestMessages(requests)).toEqual([
+    undefined,
+    undefined,
+    "waiting for user input",
+    undefined,
+    undefined,
+  ]);
+  expect(JSON.stringify(requests)).not.toContain("secret launch code");
+});
+
+test("Pi ignores malformed, foreign, stale, and duplicate ask-user blocked events", async () => {
+  const requests = await startRecordingServer("pi-ask-user-invalid");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  await handlers.get("session_start")?.({ reason: "startup" }, piContext(() => true));
+  await waitFor(() => requestStates(requests).length === 1);
+  const blocked = eventHandlers.get("root:blocked");
+  expect(blocked).toBeDefined();
+
+  blocked?.(null, undefined);
+  blocked?.({ version: 2, source: "ask-user", blocked: true, seq: 100 }, undefined);
+  blocked?.({ version: 1, source: "ask_user", blocked: true, seq: 100 }, undefined);
+  blocked?.({ version: 1, source: "approval", blocked: true, seq: 100 }, undefined);
+  blocked?.({ version: 1, source: "ask-user", blocked: "yes", seq: 100 }, undefined);
+  blocked?.({ version: 1, source: "ask-user", blocked: true, seq: -1 }, undefined);
+  blocked?.({ version: 1, source: "ask-user", blocked: true, seq: 0.5 }, undefined);
+  blocked?.({
+    version: 1,
+    source: "ask-user",
+    blocked: true,
+    seq: Number.MAX_SAFE_INTEGER + 1,
+  }, undefined);
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["idle"]);
+
+  emitRootBlocked(eventHandlers, true, 1);
+  await waitFor(() => requestStates(requests).length === 2);
+  emitRootBlocked(eventHandlers, true, 1);
+  emitRootBlocked(eventHandlers, true, 2);
+  emitRootBlocked(eventHandlers, false, 1);
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["idle", "blocked"]);
+
+  emitRootBlocked(eventHandlers, false, 3);
+  await waitFor(() => requestStates(requests).length === 3);
+  expect(requestStates(requests)).toEqual(["idle", "blocked", "idle"]);
+});
+
+test("Pi settlement cannot downgrade canonical ask-user blocked state", async () => {
+  const requests = await startRecordingServer("pi-ask-user-settled");
   const { eventHandlers, handlers, pi } = createExtensionHarness();
   const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
   install(pi);
@@ -281,7 +583,7 @@ test("Pi settlement preserves explicit blocked-state precedence", async () => {
   idle = false;
   handlers.get("agent_start")?.({}, context);
   await waitFor(() => requestStates(requests).length === 2);
-  eventHandlers.get("herdr:blocked")?.({ active: true, label: "approval" }, context);
+  emitRootBlocked(eventHandlers, true, 10);
   await waitFor(() => requestStates(requests).length === 3);
 
   idle = true;
@@ -289,9 +591,76 @@ test("Pi settlement preserves explicit blocked-state precedence", async () => {
   await Bun.sleep(25);
   expect(requestStates(requests)).toEqual(["idle", "working", "blocked"]);
 
-  eventHandlers.get("herdr:blocked")?.({ active: false }, context);
+  emitRootBlocked(eventHandlers, false, 11);
   await waitFor(() => requestStates(requests).length === 4);
   expect(requestStates(requests)).toEqual(["idle", "working", "blocked", "idle"]);
+});
+
+test("Pi gives ask-user blocked precedence over children and unblocks to idle", async () => {
+  const requests = await startRecordingServer("pi-ask-user-child");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  await handlers.get("session_start")?.({ reason: "startup" }, piContext(() => true));
+  await waitFor(() => requestStates(requests).length === 1);
+  emitSubagentActivity(eventHandlers, 1, 0, 20);
+  await waitFor(() => requestStates(requests).length === 2);
+  expect(requestStates(requests)).toEqual(["idle", "working"]);
+
+  emitRootBlocked(eventHandlers, true, 20);
+  await waitFor(() => requestStates(requests).length === 3);
+  emitSubagentActivity(eventHandlers, 0, 1, 21);
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["idle", "working", "blocked"]);
+
+  emitRootBlocked(eventHandlers, false, 21);
+  await waitFor(() => requestStates(requests).length === 4);
+  expect(requestStates(requests)).toEqual(["idle", "working", "blocked", "idle"]);
+  expect(requestMessages(requests)).toEqual([
+    undefined,
+    "delegated: 1 active, 0 terminal pending",
+    "waiting for user input",
+    "delegated: 0 active, 1 terminal pending",
+  ]);
+});
+
+test("Pi clears canonical blocked listeners and sequence across reload", async () => {
+  const requests = await startRecordingServer("pi-ask-user-reload");
+  const first = createExtensionHarness();
+  const { default: installFirst } = await importFresh("./pi/herdr-agent-state.ts");
+  installFirst(first.pi);
+
+  await first.handlers.get("session_start")?.(
+    { reason: "startup" },
+    piContext(() => true),
+  );
+  await waitFor(() => requestStates(requests).length === 1);
+  emitRootBlocked(first.eventHandlers, true, 99);
+  await waitFor(() => requestStates(requests).length === 2);
+  await first.handlers.get("session_shutdown")?.({ reason: "reload" }, undefined);
+  expect(first.eventHandlers.has("root:blocked")).toBe(false);
+
+  const second = createExtensionHarness();
+  const { default: installSecond } = await importFresh("./pi/herdr-agent-state.ts");
+  installSecond(second.pi);
+  await second.handlers.get("session_start")?.(
+    { reason: "reload" },
+    piContext(() => true),
+  );
+  await waitFor(() => requestStates(requests).length === 3);
+  emitRootBlocked(second.eventHandlers, true, 0);
+  await waitFor(() => requestStates(requests).length === 4);
+  emitRootBlocked(second.eventHandlers, false, 1);
+  await waitFor(() => requestStates(requests).length === 5);
+
+  expect(requestStates(requests)).toEqual([
+    "idle",
+    "blocked",
+    "idle",
+    "blocked",
+    "idle",
+  ]);
 });
 
 test("Pi reports the session replacement source", async () => {
@@ -532,6 +901,29 @@ function piContext(isIdle: () => boolean) {
   };
 }
 
+function emitSubagentActivity(
+  eventHandlers: Map<string, Handler>,
+  active: number,
+  pending: number,
+  seq: number,
+) {
+  eventHandlers.get("subagents:activity")?.(
+    { version: 1, source: "subagents", active, pending, seq },
+    undefined,
+  );
+}
+
+function emitRootBlocked(
+  eventHandlers: Map<string, Handler>,
+  blocked: boolean,
+  seq: number,
+) {
+  eventHandlers.get("root:blocked")?.(
+    { version: 1, source: "ask-user", blocked, seq },
+    undefined,
+  );
+}
+
 function requestStates(requests: unknown[]): unknown[] {
   return requests
     .filter((request) => isRecord(request) && request.method === "pane.report_agent")
@@ -551,6 +943,12 @@ function requestState(request: unknown): unknown {
     return undefined;
   }
   return request.params.state;
+}
+
+function requestMessages(requests: unknown[]): unknown[] {
+  return requests
+    .filter((request) => isRecord(request) && request.method === "pane.report_agent")
+    .map((request) => (isRecord(request) && isRecord(request.params) ? request.params.message : undefined));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

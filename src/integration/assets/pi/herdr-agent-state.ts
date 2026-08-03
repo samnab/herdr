@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=pi
-// HERDR_INTEGRATION_VERSION=7
+// HERDR_INTEGRATION_VERSION=10
 // @ts-nocheck
 
 import net from "node:net";
@@ -16,6 +16,10 @@ const source = "herdr:pi";
 
 function enabled() {
   return HERDR_ENV === "1" && !!socketPath && !!paneId;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
 }
 
 function sendRequestAttempt(request: unknown, timeoutMs: number): Promise<boolean> {
@@ -178,20 +182,32 @@ export default function (pi) {
   }
 
   let agentActive = false;
-  let blockedCount = 0;
-  let blockedMessage: string | undefined;
+  let delegatedActive = 0;
+  let delegatedTerminalPending = 0;
+  let lastSubagentActivitySeq = -1;
+  let askUserBlocked = false;
+  let lastAskUserBlockedSeq = -1;
   let lastState: AgentState | undefined;
   let lastMessage: string | undefined;
   let rootSession = false;
 
   function desiredState() {
-    if (blockedCount > 0) {
-      return { state: "blocked" as const, message: blockedMessage };
+    if (askUserBlocked) {
+      return { state: "blocked" as const, message: "waiting for user input" };
     }
-    if (agentActive) {
-      return { state: "working" as const, message: undefined };
+
+    // A nonzero active count keeps the pane working even once the root loop
+    // settles, so the pane reflects real in-progress delegated work. Pending
+    // terminal results are diagnostic only: artifact-first monitoring remains
+    // authoritative for whether delivery actually happened.
+    const message =
+      delegatedActive > 0 || delegatedTerminalPending > 0
+        ? `delegated: ${delegatedActive} active, ${delegatedTerminalPending} terminal pending`
+        : undefined;
+    if (agentActive || delegatedActive > 0) {
+      return { state: "working" as const, message };
     }
-    return { state: "idle" as const, message: undefined };
+    return { state: "idle" as const, message };
   }
 
   function publishState(force = false) {
@@ -204,21 +220,53 @@ export default function (pi) {
     queueState(next.state, next.message);
   }
 
-  pi.events.on("herdr:blocked", (data) => {
-    if (!rootSession) {
+  const unsubscribeAskUserBlocked = pi.events.on("root:blocked", (data) => {
+    if (!rootSession || !isRecord(data)) {
       return;
     }
-    if (!data?.active) {
-      blockedCount = Math.max(0, blockedCount - 1);
-      if (blockedCount === 0) {
-        blockedMessage = undefined;
-      }
-      publishState();
+    const { version, source: eventSource, blocked, seq } = data;
+    if (
+      version !== 1 ||
+      eventSource !== "ask-user" ||
+      typeof blocked !== "boolean" ||
+      typeof seq !== "number" ||
+      !Number.isSafeInteger(seq) ||
+      seq < 0 ||
+      seq <= lastAskUserBlockedSeq
+    ) {
       return;
     }
 
-    blockedCount += 1;
-    blockedMessage = data.label;
+    lastAskUserBlockedSeq = seq;
+    askUserBlocked = blocked;
+    publishState();
+  });
+
+  const unsubscribeSubagentActivity = pi.events.on("subagents:activity", (data) => {
+    if (!rootSession || !isRecord(data)) {
+      return;
+    }
+    const { version, source: eventSource, active, pending, seq } = data;
+    if (
+      version !== 1 ||
+      eventSource !== "subagents" ||
+      typeof active !== "number" ||
+      !Number.isSafeInteger(active) ||
+      active < 0 ||
+      typeof pending !== "number" ||
+      !Number.isSafeInteger(pending) ||
+      pending < 0 ||
+      typeof seq !== "number" ||
+      !Number.isSafeInteger(seq) ||
+      seq < 0 ||
+      seq <= lastSubagentActivitySeq
+    ) {
+      return;
+    }
+
+    lastSubagentActivitySeq = seq;
+    delegatedActive = active;
+    delegatedTerminalPending = pending;
     publishState();
   });
 
@@ -251,5 +299,17 @@ export default function (pi) {
 
     agentActive = false;
     publishState();
+  });
+
+  pi.on("session_shutdown", () => {
+    rootSession = false;
+    agentActive = false;
+    delegatedActive = 0;
+    delegatedTerminalPending = 0;
+    lastSubagentActivitySeq = -1;
+    askUserBlocked = false;
+    lastAskUserBlockedSeq = -1;
+    unsubscribeSubagentActivity();
+    unsubscribeAskUserBlocked();
   });
 }
