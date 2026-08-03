@@ -57,15 +57,15 @@ const socketPlugins = [
   { name: "Kilo", modulePath: "./kilo/herdr-agent-state.js", sessionID: "kilo-session" },
 ] as const;
 
-test("Pi managed integration metadata is version 10 and requires shutdown cleanup", async () => {
+test("Pi managed integration metadata is version 11 and requires shutdown cleanup", async () => {
   const [asset, integrationModule, integrationTests] = await Promise.all([
     readFile(new URL("./pi/herdr-agent-state.ts", import.meta.url), "utf8"),
     readFile(new URL("../mod.rs", import.meta.url), "utf8"),
     readFile(new URL("../tests.rs", import.meta.url), "utf8"),
   ]);
 
-  expect(asset).toContain("// HERDR_INTEGRATION_VERSION=10");
-  expect(integrationModule).toContain("const PI_INTEGRATION_VERSION: u32 = 10;");
+  expect(asset).toContain("// HERDR_INTEGRATION_VERSION=11");
+  expect(integrationModule).toContain("const PI_INTEGRATION_VERSION: u32 = 11;");
   expect(integrationModule).toContain("const OMP_INTEGRATION_VERSION: u32 = 8;");
   expect(integrationTests).toContain(
     'assert!(PI_EXTENSION_ASSET.contains("pi.on(\\"session_shutdown\\""));',
@@ -335,6 +335,101 @@ test("Pi tracks overlapping delegated children, working while any remain active"
   ]);
 });
 
+test("Pi goes working while a background terminal is running, then idle once it stops", async () => {
+  const requests = await startRecordingServer("pi-background-running");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  expect(eventHandlers.has("background-terminals:status")).toBe(true);
+
+  await handlers.get("session_start")?.({ reason: "startup" }, piContext(() => true));
+  await waitFor(() => requestStates(requests).length === 1);
+
+  emitBackgroundStatus(eventHandlers, 1, 70);
+  await waitFor(() => requestStates(requests).length === 2);
+  emitBackgroundStatus(eventHandlers, 0, 71);
+  await waitFor(() => requestStates(requests).length === 3);
+
+  expect(requestStates(requests)).toEqual(["idle", "working", "idle"]);
+  expect(requestMessages(requests)).toEqual([
+    undefined,
+    "background: 1 running",
+    undefined,
+  ]);
+});
+
+test("Pi combines delegated and background counts in one sanitized message", async () => {
+  const requests = await startRecordingServer("pi-background-combined");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  await handlers.get("session_start")?.({ reason: "startup" }, piContext(() => true));
+  await waitFor(() => requestStates(requests).length === 1);
+
+  emitSubagentActivity(eventHandlers, 1, 0, 80);
+  await waitFor(() => requestStates(requests).length === 2);
+  emitBackgroundStatus(eventHandlers, 2, 81);
+  await waitFor(() => requestStates(requests).length === 3);
+
+  expect(requestStates(requests)).toEqual(["idle", "working", "working"]);
+  expect(requestMessages(requests)).toEqual([
+    undefined,
+    "delegated: 1 active, 0 terminal pending",
+    "delegated: 1 active, 0 terminal pending, background: 2 running",
+  ]);
+});
+
+test("Pi ignores malformed, foreign, and stale background terminal status payloads", async () => {
+  const requests = await startRecordingServer("pi-background-invalid");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  await handlers.get("session_start")?.({ reason: "startup" }, piContext(() => true));
+  await waitFor(() => requestStates(requests).length === 1);
+  const status = eventHandlers.get("background-terminals:status");
+  expect(status).toBeDefined();
+
+  status?.(null, undefined);
+  status?.({ version: 2, source: "background-terminals", running: 1, seq: 90 }, undefined);
+  status?.({ version: 1, source: "background-terminal", running: 1, seq: 90 }, undefined);
+  status?.({ version: 1, source: "background-terminals", running: -1, seq: 90 }, undefined);
+  status?.({ version: 1, source: "background-terminals", running: 0.5, seq: 90 }, undefined);
+  status?.({ version: 1, source: "background-terminals", running: 1, seq: Number.NaN }, undefined);
+  status?.({ version: 1, source: "background-terminals", running: 1, seq: -1 }, undefined);
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["idle"]);
+
+  emitBackgroundStatus(eventHandlers, 1, 91);
+  await waitFor(() => requestStates(requests).length === 2);
+  emitBackgroundStatus(eventHandlers, 0, 90);
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["idle", "working"]);
+});
+
+test("Pi gives ask-user blocked precedence over a running background terminal", async () => {
+  const requests = await startRecordingServer("pi-ask-user-background");
+  const { eventHandlers, handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  await handlers.get("session_start")?.({ reason: "startup" }, piContext(() => true));
+  await waitFor(() => requestStates(requests).length === 1);
+  emitBackgroundStatus(eventHandlers, 1, 100);
+  await waitFor(() => requestStates(requests).length === 2);
+  expect(requestStates(requests)).toEqual(["idle", "working"]);
+
+  emitRootBlocked(eventHandlers, true, 100);
+  await waitFor(() => requestStates(requests).length === 3);
+  expect(requestStates(requests)).toEqual(["idle", "working", "blocked"]);
+
+  emitRootBlocked(eventHandlers, false, 101);
+  await waitFor(() => requestStates(requests).length === 4);
+  expect(requestStates(requests)).toEqual(["idle", "working", "blocked", "working"]);
+});
+
 test("Pi keeps the pane working while delegated children remain active past root settle", async () => {
   const requests = await startRecordingServer("pi-child-diagnostics");
   const { eventHandlers, handlers, pi } = createExtensionHarness();
@@ -440,6 +535,7 @@ test("Pi clears child activity listeners across shutdown and reload", async () =
 
   await first.handlers.get("session_shutdown")?.({ reason: "reload" }, undefined);
   expect(first.eventHandlers.has("subagents:activity")).toBe(false);
+  expect(first.eventHandlers.has("background-terminals:status")).toBe(false);
   expect(first.eventHandlers.has("root:blocked")).toBe(false);
   expect(first.eventHandlers.has("herdr:blocked")).toBe(false);
 
@@ -909,6 +1005,17 @@ function emitSubagentActivity(
 ) {
   eventHandlers.get("subagents:activity")?.(
     { version: 1, source: "subagents", active, pending, seq },
+    undefined,
+  );
+}
+
+function emitBackgroundStatus(
+  eventHandlers: Map<string, Handler>,
+  running: number,
+  seq: number,
+) {
+  eventHandlers.get("background-terminals:status")?.(
+    { version: 1, source: "background-terminals", running, seq },
     undefined,
   );
 }

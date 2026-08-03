@@ -80,7 +80,7 @@ Herdr writes the bundled extension to:
 
 If `PI_CODING_AGENT_DIR` is set, Herdr writes to `$PI_CODING_AGENT_DIR/extensions/herdr-agent-state.ts` instead. Herdr creates the extensions directory when the Pi agent directory already exists. Uninstall removes only that extension file.
 
-The integration also accepts versioned aggregate `subagents:activity` events (`active`/`pending` counts) from compatible same-process Pi subagent extensions. A nonzero `active` count keeps the parent pane `working` even after the root loop settles; the pane goes `idle` once `active` reaches zero, whether or not any results are still `pending` delivery. This does not create individual virtual workers, and Pi behavior is unchanged when no producer is installed. Pane state is observability only — delivered result artifacts remain authoritative for completion.
+The integration also accepts versioned aggregate `subagents:activity` events (`active`/`pending` counts) from compatible same-process Pi subagent extensions, and versioned aggregate `background-terminals:status` events (`running` count) from a compatible same-process Pi background-terminals extension. A nonzero `active` count, or any `running` background terminal, keeps the parent pane `working` even after the root loop settles; the pane goes `idle` once `active` reaches zero and no terminal is running, whether or not any results are still `pending` delivery — terminal or pending result delivery alone does not keep the pane working. This does not create individual virtual workers, and Pi behavior is unchanged when no producer is installed. Pane state is observability only — delivered result artifacts remain authoritative for completion.
 
 ## OMP
 

@@ -78,7 +78,7 @@ Herdr 把内置扩展写入:
 
 如果设置了 `PI_CODING_AGENT_DIR`,Herdr 会改为写入 `$PI_CODING_AGENT_DIR/extensions/herdr-agent-state.ts`。如果 Pi agent 目录已经存在,Herdr 会创建 extensions 目录。卸载只删除那个扩展文件。
 
-该集成还会接收兼容的同进程 Pi 子智能体扩展发出的、带版本的聚合 `subagents:activity` 事件(`active`/`pending` 计数)。只要 `active` 大于零,即使根循环已结束,父窗格仍保持 `working`;一旦 `active` 降为零,窗格就变为 `idle`,无论结果是否仍处于 `pending` 交付状态。这不会创建单独的虚拟工作者;未安装事件生产者时,Pi 的行为保持不变。窗格状态仅用于观测,已交付的结果产物才是完成的最终依据。
+该集成还会接收兼容的同进程 Pi 子智能体扩展发出的、带版本的聚合 `subagents:activity` 事件(`active`/`pending` 计数),以及兼容的同进程 Pi 后台终端扩展发出的、带版本的聚合 `background-terminals:status` 事件(`running` 计数)。只要 `active` 大于零,或存在任意正在 `running` 的后台终端,即使根循环已结束,父窗格仍保持 `working`;一旦 `active` 降为零且没有终端在运行,窗格就变为 `idle`,无论结果是否仍处于 `pending` 交付状态——仅终端或结果处于 `pending` 交付状态本身并不会让窗格保持 `working`。这不会创建单独的虚拟工作者;未安装事件生产者时,Pi 的行为保持不变。窗格状态仅用于观测,已交付的结果产物才是完成的最终依据。
 
 ## OMP
 

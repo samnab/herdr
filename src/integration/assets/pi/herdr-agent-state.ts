@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=pi
-// HERDR_INTEGRATION_VERSION=10
+// HERDR_INTEGRATION_VERSION=11
 // @ts-nocheck
 
 import net from "node:net";
@@ -185,6 +185,8 @@ export default function (pi) {
   let delegatedActive = 0;
   let delegatedTerminalPending = 0;
   let lastSubagentActivitySeq = -1;
+  let backgroundRunning = 0;
+  let lastBackgroundStatusSeq = -1;
   let askUserBlocked = false;
   let lastAskUserBlockedSeq = -1;
   let lastState: AgentState | undefined;
@@ -196,15 +198,22 @@ export default function (pi) {
       return { state: "blocked" as const, message: "waiting for user input" };
     }
 
-    // A nonzero active count keeps the pane working even once the root loop
-    // settles, so the pane reflects real in-progress delegated work. Pending
-    // terminal results are diagnostic only: artifact-first monitoring remains
-    // authoritative for whether delivery actually happened.
-    const message =
-      delegatedActive > 0 || delegatedTerminalPending > 0
-        ? `delegated: ${delegatedActive} active, ${delegatedTerminalPending} terminal pending`
-        : undefined;
-    if (agentActive || delegatedActive > 0) {
+    // A nonzero active count, or a running same-process background terminal,
+    // keeps the pane working even once the root loop settles, so the pane
+    // reflects real in-progress work. Pending terminal results are
+    // diagnostic only: artifact-first monitoring remains authoritative for
+    // whether delivery actually happened.
+    const messageParts: string[] = [];
+    if (delegatedActive > 0 || delegatedTerminalPending > 0) {
+      messageParts.push(
+        `delegated: ${delegatedActive} active, ${delegatedTerminalPending} terminal pending`,
+      );
+    }
+    if (backgroundRunning > 0) {
+      messageParts.push(`background: ${backgroundRunning} running`);
+    }
+    const message = messageParts.length > 0 ? messageParts.join(", ") : undefined;
+    if (agentActive || delegatedActive > 0 || backgroundRunning > 0) {
       return { state: "working" as const, message };
     }
     return { state: "idle" as const, message };
@@ -270,6 +279,33 @@ export default function (pi) {
     publishState();
   });
 
+  const unsubscribeBackgroundStatus = pi.events.on(
+    "background-terminals:status",
+    (data) => {
+      if (!rootSession || !isRecord(data)) {
+        return;
+      }
+      const { version, source: eventSource, running, seq } = data;
+      if (
+        version !== 1 ||
+        eventSource !== "background-terminals" ||
+        typeof running !== "number" ||
+        !Number.isSafeInteger(running) ||
+        running < 0 ||
+        typeof seq !== "number" ||
+        !Number.isSafeInteger(seq) ||
+        seq < 0 ||
+        seq <= lastBackgroundStatusSeq
+      ) {
+        return;
+      }
+
+      lastBackgroundStatusSeq = seq;
+      backgroundRunning = running;
+      publishState();
+    },
+  );
+
   pi.on("session_start", async (event, ctx) => {
     if (ctx?.hasUI !== true) {
       return;
@@ -307,9 +343,12 @@ export default function (pi) {
     delegatedActive = 0;
     delegatedTerminalPending = 0;
     lastSubagentActivitySeq = -1;
+    backgroundRunning = 0;
+    lastBackgroundStatusSeq = -1;
     askUserBlocked = false;
     lastAskUserBlockedSeq = -1;
     unsubscribeSubagentActivity();
+    unsubscribeBackgroundStatus();
     unsubscribeAskUserBlocked();
   });
 }
